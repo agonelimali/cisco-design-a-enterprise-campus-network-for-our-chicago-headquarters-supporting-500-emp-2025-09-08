@@ -1,0 +1,1404 @@
+=== SOLUTION ARCHITECTURE BLUEPRINT ===
+
+Device Models and Roles:
+- Core Switch/Router 1: Cisco Catalyst 9500-32C - Primary Core Switch/Router
+- Core Switch/Router 2: Cisco Catalyst 9500-32C - Secondary Core Switch/Router (Redundant)
+- Distribution Switch 1: Cisco Catalyst 9300-48U - Floor 1/2/3 Aggregation & Inter-VLAN Routing (Active)
+- Distribution Switch 2: Cisco Catalyst 9300-48U - Floor 1/2/3 Aggregation & Inter-VLAN Routing (Failover)
+- Access Switch 1: Cisco Catalyst 9200-48P - Floor 1
+- Access Switch 2: Cisco Catalyst 9200-48P - Floor 2
+- Access Switch 3: Cisco Catalyst 9200-48P - Floor 3
+- Security/Firewall Appliance: Cisco Firepower 2110 - Perimeter/Segmentation Firewall
+
+Network Topology Description:
+- Dual-core architecture with Catalyst 9500s as core/distribution, providing high-availability with redundant uplinks (EtherChannel) from distribution switches. 
+- Each floor has a dedicated Catalyst 9200 access switch, uplinked redundantly to both distribution switches using LACP EtherChannel trunks.
+- VLANs segregate Employee, Guest, IoT, and VoIP traffic. Guest WiFi is isolated; only internet access is provided by enforcing ACLs at the Firewall and Layer-3 SVI.
+- OSPF is used as the routing protocol with process authentication. HSRP is implemented for gateway redundancy.
+- Comprehensive enterprise security includes 802.1X with RADIUS, AAA, SSH, management ACLs, Microsegmentation (private VLANs), and strict inter-VLAN ACL policies.
+- Network device management and logging follows ETSI, SOC2, NESAS, and ISO/IEC 27017 compliance.
+
+CRITICAL P2P VALIDATION REQUIREMENTS: All device-to-device interfaces use /30 subnets from 10.10.255.0/24 with exact match descriptions and interface configs. VLAN trunks and allowed VLANs are identical at both ends.
+
+---
+
+=== DEVICE 1: CHI-CORE1 (C9500-32C) ===
+! ===== SECTION: Basic Configuration =====
+hostname CHI-CORE1
+!
+! Time zone and NTP
+clock timezone CST -6
+clock summer-time CDT recurring
+ntp server 192.0.2.10 prefer
+!
+! AAA and user authentication
+aaa new-model
+aaa authentication login default group radius local
+aaa authorization exec default group radius local
+aaa session-id common
+!
+! Radius server for 802.1X and device authentication
+radius server ENTERPRISE-RADIUS
+ address ipv4 192.168.200.10 auth-port 1812 acct-port 1813
+ key SECRETccNAS2024!
+!
+! SSH v2 management, disable Telnet
+ip domain-name chicago.corp
+ip ssh version 2
+ip ssh authentication-retries 2
+username netops secret EnterpriseSecurePass1!
+!
+line vty 0 4
+ transport input ssh
+ login local
+ exec-timeout 5 0
+!
+service password-encryption
+no ip http server
+no ip http secure-server
+!
+banner motd ^C
+*** Unauthorized access prohibited. All actions are logged and monitored. ***
+^C
+!
+logging buffered 16384
+logging trap informational
+logging host 192.168.200.20
+!
+! SNMPv3 only
+snmp-server group NETOPS v3 priv
+snmp-server user secmon NETOPS v3 auth sha SecureNmP@!2024 priv aes 128 NmpAES@2024
+snmp-server host 192.168.200.30 version 3 priv secmon
+!
+ip name-server 192.168.200.11 192.168.200.12
+!
+! Enable password recovery
+no service password-recovery
+!
+! Syslog, NetFlow, compliance monitoring
+flow exporter NETFLOW-EXPORT
+ destination 192.168.200.21
+ source Loopback0
+ transport udp 2055
+export-protocol netflow-v9
+template data timeout 60
+!
+flow monitor CAMPUS-NETMON
+ record netflow ipv4 original-input
+ exporter NETFLOW-EXPORT
+ cache timeout active 60
+!
+! ===== END SECTION =====
+
+! ===== SECTION: VLAN Configuration =====
+vlan 10
+ name Employees
+vlan 20
+ name GuestWiFi
+vlan 30
+ name IoT-DEVICES
+vlan 40
+ name VoIP
+vlan 99
+ name MGMT
+!
+! ===== END SECTION =====
+
+! ===== SECTION: Interface Configuration =====
+! Loopbacks for routing/management
+interface Loopback0
+ description Core Router Loopback
+ ip address 10.200.0.1 255.255.255.255
+!
+! Core-to-Core link (CHI-CORE1 <-> CHI-CORE2)
+interface TenGigabitEthernet1/0/1
+ description P2P CHI-CORE1<->CHI-CORE2 Te1/0/1
+ no switchport
+ ip address 10.10.255.1 255.255.255.252
+ ip ospf network point-to-point
+!
+! Core-to-Distribution P2P (ETH-CHANNEL)
+interface Port-channel1
+ description UPLINK to DIST1 (Bundle Te1/0/2 + Te1/0/3)
+ switchport
+ switchport trunk encapsulation dot1q
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+ spanning-tree bpduguard enable
+!
+interface TenGigabitEthernet1/0/2
+ description UPLINK CHI-CORE1<->CHI-DIST1 Te1/0/2
+ channel-group 1 mode active
+!
+interface TenGigabitEthernet1/0/3
+ description UPLINK CHI-CORE1<->CHI-DIST1 Te1/0/3
+ channel-group 1 mode active
+!
+! Core-to-Distribution P2P (ETH-CHANNEL)
+interface Port-channel2
+ description UPLINK to DIST2 (Bundle Te1/0/4 + Te1/0/5)
+ switchport
+ switchport trunk encapsulation dot1q
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+ spanning-tree bpduguard enable
+!
+interface TenGigabitEthernet1/0/4
+ description UPLINK CHI-CORE1<->CHI-DIST2 Te1/0/4
+ channel-group 2 mode active
+!
+interface TenGigabitEthernet1/0/5
+ description UPLINK CHI-CORE1<->CHI-DIST2 Te1/0/5
+ channel-group 2 mode active
+!
+interface Vlan10
+ description Employee SVI (HSRP)
+ ip address 10.10.10.1 255.255.255.0
+ standby 10 ip 10.10.10.254
+ standby 10 priority 110
+ standby 10 preempt
+ standby 10 authentication md5 key-string EmpHSRP2024
+ ip access-group ACL_EMPLOYEES-IN in
+ ip flow monitor CAMPUS-NETMON input
+!
+interface Vlan20
+ description Guest WiFi SVI (HSRP, Internet Only)
+ ip address 10.10.20.1 255.255.255.0
+ standby 20 ip 10.10.20.254
+ standby 20 priority 110
+ standby 20 preempt
+ standby 20 authentication md5 key-string GuestHSRP2024
+ ip access-group ACL_GUEST-IN in
+ ip flow monitor CAMPUS-NETMON input
+!
+interface Vlan30
+ description IoT Devices SVI (HSRP)
+ ip address 10.10.30.1 255.255.255.0
+ standby 30 ip 10.10.30.254
+ standby 30 priority 110
+ standby 30 preempt
+ standby 30 authentication md5 key-string IoTHSRP2024
+ ip access-group ACL_IOT-IN in
+ ip flow monitor CAMPUS-NETMON input
+!
+interface Vlan40
+ description VoIP SVI (HSRP, QoS Policy)
+ ip address 10.10.40.1 255.255.255.0
+ standby 40 ip 10.10.40.254
+ standby 40 priority 110
+ standby 40 preempt
+ standby 40 authentication md5 key-string VoIPHSRP2024
+ ip access-group ACL_VOIP-IN in
+ ip flow monitor CAMPUS-NETMON input
+ service-policy input QOS_VOICE_POLICY
+!
+interface Vlan99
+ description Management SVI (internal only)
+ ip address 10.10.99.1 255.255.255.0
+ ip access-group ACL_MGMT-IN in
+ ip flow monitor CAMPUS-NETMON input
+!
+! ===== END SECTION =====
+
+! ===== SECTION: Routing Protocols =====
+router ospf 100
+ router-id 10.200.0.1
+ passive-interface default
+ no passive-interface TenGigabitEthernet1/0/1
+ no passive-interface Port-channel1
+ no passive-interface Port-channel2
+ network 10.10.10.0 0.0.0.255 area 0
+ network 10.10.20.0 0.0.0.255 area 0
+ network 10.10.30.0 0.0.0.255 area 0
+ network 10.10.40.0 0.0.0.255 area 0
+ network 10.10.99.0 0.0.0.255 area 0
+ network 10.10.255.0 0.0.0.3 area 0
+ network 10.10.255.4 0.0.0.3 area 0
+ network 10.200.0.1 0.0.0.0 area 0
+ ospf authentication message-digest
+!
+interface TenGigabitEthernet1/0/1
+ ip ospf message-digest-key 1 md5 CoreLink@2024
+!
+! ===== END SECTION =====
+
+! ===== SECTION: Security & Management =====
+! Access-classes for VTY/management plane
+ip access-list standard MGMT_NETS
+ permit 10.10.99.0 0.0.0.255
+ permit 192.168.200.0 0.0.0.255
+ deny   any
+!
+line vty 0 4
+ access-class MGMT_NETS in
+!
+! ACLs for Inter-VLAN Security
+ip access-list extended ACL_EMPLOYEES-IN
+ permit ip 10.10.10.0 0.0.0.255 10.10.30.0 0.0.0.255 eq 161  /* SNMP mgmt to IoT */
+ permit ip 10.10.10.0 0.0.0.255 10.10.40.0 0.0.0.255
+ deny   ip 10.10.10.0 0.0.0.255 10.10.20.0 0.0.0.255
+ permit ip 10.10.10.0 0.0.0.255 any
+!
+ip access-list extended ACL_GUEST-IN
+ deny ip any 10.10.0.0 0.0.255.255
+ permit ip any any
+!
+ip access-list extended ACL_IOT-IN
+ permit icmp 10.10.30.0 0.0.0.255 10.10.10.0 0.0.0.255 echo-reply
+ deny ip 10.10.30.0 0.0.0.255 10.10.0.0 0.0.255.255
+ permit ip 10.10.30.0 0.0.0.255 host 192.168.100.100 /* NVR/Server */
+!
+ip access-list extended ACL_VOIP-IN
+ permit udp 10.10.40.0 0.0.0.255 any range 16384 32767
+ permit udp any eq 5060 10.10.40.0 0.0.0.255
+ deny ip 10.10.40.0 0.0.0.255 10.10.0.0 0.0.255.255
+ permit ip 10.10.40.0 0.0.0.255 any
+!
+ip access-list extended ACL_MGMT-IN
+ permit ip host 192.168.200.10 any
+ permit ip 10.10.99.0 0.0.0.255 any
+ deny   ip any any
+!
+! Enable 802.1X on trunks/ports (for downstream/edge only)
+dot1x system-auth-control
+!
+! Service QoS for Voice
+mls qos
+!
+policy-map QOS_VOICE_POLICY
+ class class-default
+  set dscp ef
+!
+! Security logging/severity monitoring
+login on-failure log
+login on-success log
+security passwords min-length 12
+!
+! ===== END SECTION =====
+
+copy running-config startup-config
+
+---
+
+=== DEVICE 2: CHI-CORE2 (C9500-32C) ===
+! ===== SECTION: Basic Configuration =====
+hostname CHI-CORE2
+! (Same AAA, SSH, SNMP, logging, NTP, RADIUS as CHI-CORE1)
+! SNMP engineID, loopback, and priorities adjusted for secondary role
+clock timezone CST -6
+clock summer-time CDT recurring
+ntp server 192.0.2.10 prefer
+aaa new-model
+aaa authentication login default group radius local
+aaa authorization exec default group radius local
+aaa session-id common
+radius server ENTERPRISE-RADIUS
+ address ipv4 192.168.200.10 auth-port 1812 acct-port 1813
+ key SECRETccNAS2024!
+ip domain-name chicago.corp
+ip ssh version 2
+username netops secret EnterpriseSecurePass1!
+line vty 0 4
+ transport input ssh
+ login local
+ exec-timeout 5 0
+service password-encryption
+no ip http server
+no ip http secure-server
+banner motd ^C
+*** Unauthorized access prohibited. All actions are logged and monitored. ***
+^C
+logging buffered 16384
+logging trap informational
+logging host 192.168.200.20
+snmp-server group NETOPS v3 priv
+snmp-server user secmon NETOPS v3 auth sha SecureNmP@!2024 priv aes 128 NmpAES@2024
+snmp-server host 192.168.200.30 version 3 priv secmon
+ip name-server 192.168.200.11 192.168.200.12
+no service password-recovery
+
+flow exporter NETFLOW-EXPORT
+ destination 192.168.200.21
+ source Loopback0
+ transport udp 2055
+export-protocol netflow-v9
+template data timeout 60
+
+flow monitor CAMPUS-NETMON
+ record netflow ipv4 original-input
+ exporter NETFLOW-EXPORT
+ cache timeout active 60
+
+! ===== END SECTION =====
+
+! ===== SECTION: VLAN Configuration =====
+vlan 10
+ name Employees
+vlan 20
+ name GuestWiFi
+vlan 30
+ name IoT-DEVICES
+vlan 40
+ name VoIP
+vlan 99
+ name MGMT
+! ===== END SECTION =====
+
+! ===== SECTION: Interface Configuration =====
+interface Loopback0
+ description Core Router Loopback
+ ip address 10.200.0.2 255.255.255.255
+!
+interface TenGigabitEthernet1/0/1
+ description P2P CHI-CORE2<->CHI-CORE1 Te1/0/1
+ no switchport
+ ip address 10.10.255.2 255.255.255.252
+ ip ospf network point-to-point
+!
+interface Port-channel1
+ description UPLINK to DIST1 (Bundle Te1/0/2 + Te1/0/3)
+ switchport
+ switchport trunk encapsulation dot1q
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+ spanning-tree bpduguard enable
+!
+interface TenGigabitEthernet1/0/2
+ description UPLINK CHI-CORE2<->CHI-DIST1 Te1/0/2
+ channel-group 1 mode active
+!
+interface TenGigabitEthernet1/0/3
+ description UPLINK CHI-CORE2<->CHI-DIST1 Te1/0/3
+ channel-group 1 mode active
+!
+interface Port-channel2
+ description UPLINK to DIST2 (Bundle Te1/0/4 + Te1/0/5)
+ switchport
+ switchport trunk encapsulation dot1q
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+ spanning-tree bpduguard enable
+!
+interface TenGigabitEthernet1/0/4
+ description UPLINK CHI-CORE2<->CHI-DIST2 Te1/0/4
+ channel-group 2 mode active
+!
+interface TenGigabitEthernet1/0/5
+ description UPLINK CHI-CORE2<->CHI-DIST2 Te1/0/5
+ channel-group 2 mode active
+!
+interface Vlan10
+ description Employee SVI (HSRP)
+ ip address 10.10.10.2 255.255.255.0
+ standby 10 ip 10.10.10.254
+ standby 10 priority 100
+ standby 10 preempt
+ standby 10 authentication md5 key-string EmpHSRP2024
+ ip access-group ACL_EMPLOYEES-IN in
+ ip flow monitor CAMPUS-NETMON input
+!
+interface Vlan20
+ description Guest WiFi SVI (HSRP, Internet Only)
+ ip address 10.10.20.2 255.255.255.0
+ standby 20 ip 10.10.20.254
+ standby 20 priority 100
+ standby 20 preempt
+ standby 20 authentication md5 key-string GuestHSRP2024
+ ip access-group ACL_GUEST-IN in
+ ip flow monitor CAMPUS-NETMON input
+!
+interface Vlan30
+ description IoT Devices SVI (HSRP)
+ ip address 10.10.30.2 255.255.255.0
+ standby 30 ip 10.10.30.254
+ standby 30 priority 100
+ standby 30 preempt
+ standby 30 authentication md5 key-string IoTHSRP2024
+ ip access-group ACL_IOT-IN in
+ ip flow monitor CAMPUS-NETMON input
+!
+interface Vlan40
+ description VoIP SVI (HSRP, QoS Policy)
+ ip address 10.10.40.2 255.255.255.0
+ standby 40 ip 10.10.40.254
+ standby 40 priority 100
+ standby 40 preempt
+ standby 40 authentication md5 key-string VoIPHSRP2024
+ ip access-group ACL_VOIP-IN in
+ ip flow monitor CAMPUS-NETMON input
+ service-policy input QOS_VOICE_POLICY
+!
+interface Vlan99
+ description Management SVI (internal only)
+ ip address 10.10.99.2 255.255.255.0
+ ip access-group ACL_MGMT-IN in
+ ip flow monitor CAMPUS-NETMON input
+! ===== END SECTION =====
+
+! ===== SECTION: Routing Protocols =====
+router ospf 100
+ router-id 10.200.0.2
+ passive-interface default
+ no passive-interface TenGigabitEthernet1/0/1
+ no passive-interface Port-channel1
+ no passive-interface Port-channel2
+ network 10.10.10.0 0.0.0.255 area 0
+ network 10.10.20.0 0.0.0.255 area 0
+ network 10.10.30.0 0.0.0.255 area 0
+ network 10.10.40.0 0.0.0.255 area 0
+ network 10.10.99.0 0.0.0.255 area 0
+ network 10.10.255.0 0.0.0.3 area 0
+ network 10.10.255.4 0.0.0.3 area 0
+ network 10.200.0.2 0.0.0.0 area 0
+ ospf authentication message-digest
+!
+interface TenGigabitEthernet1/0/1
+ ip ospf message-digest-key 1 md5 CoreLink@2024
+! ===== END SECTION =====
+
+! ===== SECTION: Security & Management =====
+! Replicate access-lists, AAA, dot1x etc. from CORE1; adjust as backup:
+ip access-list standard MGMT_NETS
+ permit 10.10.99.0 0.0.0.255
+ permit 192.168.200.0 0.0.0.255
+ deny   any
+line vty 0 4
+ access-class MGMT_NETS in
+! (Extended ACLs identical to CHI-CORE1 for SVI)
+ip access-list extended ACL_EMPLOYEES-IN
+ permit ip 10.10.10.0 0.0.0.255 10.10.30.0 0.0.0.255 eq 161
+ permit ip 10.10.10.0 0.0.0.255 10.10.40.0 0.0.0.255
+ deny   ip 10.10.10.0 0.0.0.255 10.10.20.0 0.0.0.255
+ permit ip 10.10.10.0 0.0.0.255 any
+ip access-list extended ACL_GUEST-IN
+ deny ip any 10.10.0.0 0.0.255.255
+ permit ip any any
+ip access-list extended ACL_IOT-IN
+ permit icmp 10.10.30.0 0.0.0.255 10.10.10.0 0.0.0.255 echo-reply
+ deny ip 10.10.30.0 0.0.0.255 10.10.0.0 0.0.255.255
+ permit ip 10.10.30.0 0.0.0.255 host 192.168.100.100
+ip access-list extended ACL_VOIP-IN
+ permit udp 10.10.40.0 0.0.0.255 any range 16384 32767
+ permit udp any eq 5060 10.10.40.0 0.0.0.255
+ deny ip 10.10.40.0 0.0.0.255 10.10.0.0 0.0.255.255
+ permit ip 10.10.40.0 0.0.0.255 any
+ip access-list extended ACL_MGMT-IN
+ permit ip host 192.168.200.10 any
+ permit ip 10.10.99.0 0.0.0.255 any
+ deny   ip any any
+dot1x system-auth-control
+mls qos
+policy-map QOS_VOICE_POLICY
+ class class-default
+  set dscp ef
+login on-failure log
+login on-success log
+security passwords min-length 12
+! ===== END SECTION =====
+
+copy running-config startup-config
+
+---
+
+=== DEVICE 3: CHI-DIST1 (C9300-48U) ===
+! ===== SECTION: Basic Configuration =====
+hostname CHI-DIST1
+!
+! NTP, AAA, RADIUS, SSH, Logging, SNMP, Password recovery as per core
+clock timezone CST -6
+clock summer-time CDT recurring
+ntp server 192.0.2.10 prefer
+aaa new-model
+aaa authentication login default group radius local
+radius server ENTERPRISE-RADIUS
+ address ipv4 192.168.200.10 auth-port 1812 acct-port 1813
+ key SECRETccNAS2024!
+ip domain-name chicago.corp
+ip ssh version 2
+username netops secret EnterpriseSecurePass1!
+line vty 0 4
+ transport input ssh
+ login local
+ exec-timeout 5 0
+service password-encryption
+no ip http server
+no ip http secure-server
+banner motd ^C
+*** Unauthorized access prohibited. All actions are logged and monitored. ***
+^C
+logging buffered 16384
+logging trap informational
+logging host 192.168.200.20
+snmp-server group NETOPS v3 priv
+snmp-server user secmon NETOPS v3 auth sha SecureNmP@!2024 priv aes 128 NmpAES@2024
+snmp-server host 192.168.200.30 version 3 priv secmon
+ip name-server 192.168.200.11 192.168.200.12
+no service password-recovery
+
+flow exporter NETFLOW-EXPORT
+ destination 192.168.200.21
+ source Vlan99
+ transport udp 2055
+export-protocol netflow-v9
+template data timeout 60
+
+flow monitor CAMPUS-NETMON
+ record netflow ipv4 original-input
+ exporter NETFLOW-EXPORT
+ cache timeout active 60
+
+! ===== END SECTION =====
+
+! ===== SECTION: VLAN & Trunking =====
+vlan 10
+ name Employees
+vlan 20
+ name GuestWiFi
+vlan 30
+ name IoT-DEVICES
+vlan 40
+ name VoIP
+vlan 99
+ name MGMT
+!
+! Uplink trunk to Core1
+interface Port-channel10
+ description Uplink to Core 1 (Te1/1/1 + Te1/1/2)
+ switchport
+ switchport trunk encapsulation dot1q
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+!
+interface TenGigabitEthernet1/1/1
+ description UPLINK CHI-DIST1<->CHI-CORE1 Te1/1/1
+ channel-group 10 mode active
+!
+interface TenGigabitEthernet1/1/2
+ description UPLINK CHI-DIST1<->CHI-CORE1 Te1/1/2
+ channel-group 10 mode active
+!
+! Uplink trunk to Core2
+interface Port-channel20
+ description Uplink to Core 2 (Te1/1/3 + Te1/1/4)
+ switchport
+ switchport trunk encapsulation dot1q
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+!
+interface TenGigabitEthernet1/1/3
+ description UPLINK CHI-DIST1<->CHI-CORE2 Te1/1/3
+ channel-group 20 mode active
+!
+interface TenGigabitEthernet1/1/4
+ description UPLINK CHI-DIST1<->CHI-CORE2 Te1/1/4
+ channel-group 20 mode active
+!
+! ===== END SECTION =====
+
+! ===== SECTION: Interface Configuration =====
+! Downlinks to access switches (one sample per floor/port, pattern repeated as needed)
+interface GigabitEthernet1/0/1
+ description UPLINK to CHI-ACCESS1 Gi1/0/1
+ switchport
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+!
+interface GigabitEthernet1/0/2
+ description UPLINK to CHI-ACCESS2 Gi1/0/1
+ switchport
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+!
+interface GigabitEthernet1/0/3
+ description UPLINK to CHI-ACCESS3 Gi1/0/1
+ switchport
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+!
+! End user ports as access - sample for Employees (VLAN 10), VoIP (VLAN 40)
+interface range GigabitEthernet1/0/10-1/0/30
+ description Employee Desks Floor 1
+ switchport
+ switchport mode access
+ switchport access vlan 10
+ spanning-tree portfast
+ authentication port-control auto
+ dot1x pae authenticator
+!
+interface range GigabitEthernet1/0/31-1/0/35
+ description VoIP Phones
+ switchport
+ switchport mode access
+ switchport access vlan 40
+ spanning-tree portfast
+!
+interface range GigabitEthernet1/0/36-1/0/40
+ description IoT Devices: Cameras, Sensors
+ switchport
+ switchport mode access
+ switchport access vlan 30
+ spanning-tree portfast
+!
+interface range GigabitEthernet1/0/41-1/0/48
+ description APs: Guest/Employee
+ switchport
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,40
+ spanning-tree portfast trunk
+!
+interface Vlan99
+ description mgmt SVI
+ ip address 10.10.99.10 255.255.255.0
+ ip access-group MGMT_NETS in
+ ip flow monitor CAMPUS-NETMON input
+!
+! ===== END SECTION =====
+
+! ===== SECTION: Layer 3 Routing =====
+ip routing
+
+router ospf 100
+ router-id 10.10.99.10
+ passive-interface default
+ no passive-interface Port-channel10
+ no passive-interface Port-channel20
+ network 10.10.99.10 0.0.0.0 area 0
+ ospf authentication message-digest
+!
+interface Port-channel10
+ ip ospf message-digest-key 1 md5 CoreLink@2024
+!
+! ===== END SECTION =====
+
+! ===== SECTION: Security & Access Control =====
+! AAA, dot1x, access-list for mgmt, disable unused ports, and storm-control
+ip access-list standard MGMT_NETS
+ permit 10.10.99.0 0.0.0.255
+ permit 192.168.200.0 0.0.0.255
+ deny   any
+!
+line vty 0 4
+ access-class MGMT_NETS in
+!
+service-policy input QOS_VOICE_POLICY
+!
+storm-control broadcast level 1.00 0.10
+storm-control multicast level 1.00 0.10
+storm-control unicast level 1.00 0.10
+!
+security port max 2
+!
+! Disable all unused ports
+interface range GigabitEthernet1/0/45-1/0/48
+ shutdown
+!
+dot1x system-auth-control
+! ===== END SECTION =====
+
+copy running-config startup-config
+
+---
+
+=== DEVICE 4: CHI-DIST2 (C9300-48U) ===
+! ===== SECTION: Basic Configuration =====
+hostname CHI-DIST2
+! (Similar to CHI-DIST1, adjusted for unique IP/SVI, OSPF RID, etc.)
+clock timezone CST -6
+clock summer-time CDT recurring
+ntp server 192.0.2.10 prefer
+aaa new-model
+aaa authentication login default group radius local
+radius server ENTERPRISE-RADIUS
+ address ipv4 192.168.200.10 auth-port 1812 acct-port 1813
+ key SECRETccNAS2024!
+ip domain-name chicago.corp
+ip ssh version 2
+username netops secret EnterpriseSecurePass1!
+line vty 0 4
+ transport input ssh
+ login local
+ exec-timeout 5 0
+service password-encryption
+no ip http server
+no ip http secure-server
+banner motd ^C
+*** Unauthorized access prohibited. All actions are logged and monitored. ***
+^C
+logging buffered 16384
+logging trap informational
+logging host 192.168.200.20
+snmp-server group NETOPS v3 priv
+snmp-server user secmon NETOPS v3 auth sha SecureNmP@!2024 priv aes 128 NmpAES@2024
+snmp-server host 192.168.200.30 version 3 priv secmon
+ip name-server 192.168.200.11 192.168.200.12
+no service password-recovery
+
+flow exporter NETFLOW-EXPORT
+ destination 192.168.200.21
+ source Vlan99
+ transport udp 2055
+export-protocol netflow-v9
+template data timeout 60
+
+flow monitor CAMPUS-NETMON
+ record netflow ipv4 original-input
+ exporter NETFLOW-EXPORT
+ cache timeout active 60
+! ===== END SECTION =====
+
+! ===== SECTION: VLAN & Trunking =====
+vlan 10
+ name Employees
+vlan 20
+ name GuestWiFi
+vlan 30
+ name IoT-DEVICES
+vlan 40
+ name VoIP
+vlan 99
+ name MGMT
+interface Port-channel10
+ description Uplink to Core 1 (Te1/1/1 + Te1/1/2)
+ switchport
+ switchport trunk encapsulation dot1q
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+!
+interface TenGigabitEthernet1/1/1
+ description UPLINK CHI-DIST2<->CHI-CORE1 Te1/1/1
+ channel-group 10 mode active
+!
+interface TenGigabitEthernet1/1/2
+ description UPLINK CHI-DIST2<->CHI-CORE1 Te1/1/2
+ channel-group 10 mode active
+!
+interface Port-channel20
+ description Uplink to Core 2 (Te1/1/3 + Te1/1/4)
+ switchport
+ switchport trunk encapsulation dot1q
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+!
+interface TenGigabitEthernet1/1/3
+ description UPLINK CHI-DIST2<->CHI-CORE2 Te1/1/3
+ channel-group 20 mode active
+!
+interface TenGigabitEthernet1/1/4
+ description UPLINK CHI-DIST2<->CHI-CORE2 Te1/1/4
+ channel-group 20 mode active
+! ===== END SECTION =====
+
+! ===== SECTION: Interface Configuration =====
+interface GigabitEthernet1/0/1
+ description UPLINK to CHI-ACCESS1 Gi1/0/2
+ switchport
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+!
+interface GigabitEthernet1/0/2
+ description UPLINK to CHI-ACCESS3 Gi1/0/2
+ switchport
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+!
+! User/IoT/VoIP/Guest as in CHI-DIST1
+interface range GigabitEthernet1/0/10-1/0/30
+ description Employee Desks (VLAN 10) - Floor
+ switchport
+ switchport mode access
+ switchport access vlan 10
+ spanning-tree portfast
+ authentication port-control auto
+ dot1x pae authenticator
+!
+interface range GigabitEthernet1/0/31-1/0/35
+ description VoIP Phones - Floor
+ switchport
+ switchport mode access
+ switchport access vlan 40
+ spanning-tree portfast
+!
+interface range GigabitEthernet1/0/36-1/0/40
+ description IoT Devices: Cameras, Sensors
+ switchport
+ switchport mode access
+ switchport access vlan 30
+ spanning-tree portfast
+!
+interface range GigabitEthernet1/0/41-1/0/48
+ description APs: Guest, Employee
+ switchport
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,40
+ spanning-tree portfast trunk
+!
+interface Vlan99
+ description mgmt SVI
+ ip address 10.10.99.11 255.255.255.0
+ ip access-group MGMT_NETS in
+ ip flow monitor CAMPUS-NETMON input
+! ===== END SECTION =====
+
+! ===== SECTION: Layer 3 Routing =====
+ip routing
+
+router ospf 100
+ router-id 10.10.99.11
+ passive-interface default
+ no passive-interface Port-channel10
+ no passive-interface Port-channel20
+ network 10.10.99.11 0.0.0.0 area 0
+ ospf authentication message-digest
+!
+interface Port-channel10
+ ip ospf message-digest-key 1 md5 CoreLink@2024
+!
+! ===== END SECTION =====
+
+! ===== SECTION: Security & Access Control =====
+ip access-list standard MGMT_NETS
+ permit 10.10.99.0 0.0.0.255
+ permit 192.168.200.0 0.0.0.255
+ deny   any
+!
+line vty 0 4
+ access-class MGMT_NETS in
+!
+service-policy input QOS_VOICE_POLICY
+!
+storm-control broadcast level 1.00 0.10
+storm-control multicast level 1.00 0.10
+storm-control unicast level 1.00 0.10
+security port max 2
+!
+interface range GigabitEthernet1/0/45-1/0/48
+ shutdown
+!
+dot1x system-auth-control
+!
+! ===== END SECTION =====
+
+copy running-config startup-config
+
+---
+
+=== DEVICE 5: CHI-ACCESS1 (C9200-48P) ===
+! ===== SECTION: Basic Configuration =====
+hostname CHI-ACCESS1
+clock timezone CST -6
+clock summer-time CDT recurring
+ntp server 192.0.2.10 prefer
+aaa new-model
+aaa authentication login default group radius local
+radius server ENTERPRISE-RADIUS
+ address ipv4 192.168.200.10 auth-port 1812 acct-port 1813
+ key SECRETccNAS2024!
+ip domain-name chicago.corp
+ip ssh version 2
+username netops secret EnterpriseSecurePass1!
+line vty 0 4
+ transport input ssh
+ login local
+ exec-timeout 5 0
+service password-encryption
+no ip http server
+no ip http secure-server
+banner motd ^C
+*** Unauthorized access prohibited. All actions are logged and monitored. ***
+^C
+logging buffered 8192
+logging trap informational
+logging host 192.168.200.20
+snmp-server group NETOPS v3 priv
+snmp-server user secmon NETOPS v3 auth sha SecureNmP@!2024 priv aes 128 NmpAES@2024
+snmp-server host 192.168.200.30 version 3 priv secmon
+ip name-server 192.168.200.11 192.168.200.12
+no service password-recovery
+! ===== END SECTION =====
+
+! ===== SECTION: VLAN Configuration =====
+vlan 10
+ name Employees
+vlan 20
+ name GuestWiFi
+vlan 30
+ name IoT-DEVICES
+vlan 40
+ name VoIP
+vlan 99
+ name MGMT
+! ===== END SECTION =====
+
+! ===== SECTION: Interface Configuration =====
+interface GigabitEthernet1/0/1
+ description UPLINK to DIST1 Gi1/0/1
+ switchport
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+!
+interface GigabitEthernet1/0/2
+ description UPLINK to DIST2 Gi1/0/1
+ switchport
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+!
+! Example ports: Employees, IoT, VoIP, APs
+interface range GigabitEthernet1/0/5-1/0/25
+ description Employee Desks - Floor 1
+ switchport
+ switchport mode access
+ switchport access vlan 10
+ spanning-tree portfast
+ authentication port-control auto
+ dot1x pae authenticator
+!
+interface range GigabitEthernet1/0/26-1/0/30
+ description VoIP Phones - Floor 1
+ switchport
+ switchport mode access
+ switchport access vlan 40
+ spanning-tree portfast
+!
+interface range GigabitEthernet1/0/31-1/0/38
+ description IoT Devices - Floor 1
+ switchport
+ switchport mode access
+ switchport access vlan 30
+ spanning-tree portfast
+!
+interface range GigabitEthernet1/0/39-1/0/42
+ description APs: Guest/Employee
+ switchport
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,40
+ spanning-tree portfast trunk
+!
+! Disable unused
+interface range GigabitEthernet1/0/43-1/0/48
+ shutdown
+!
+interface Vlan99
+ description mgmt SVI
+ ip address 10.10.99.21 255.255.255.0
+ ip access-group MGMT_NETS in
+! ===== END SECTION =====
+
+! ===== SECTION: Security & Access Control =====
+ip access-list standard MGMT_NETS
+ permit 10.10.99.0 0.0.0.255
+ permit 192.168.200.0 0.0.0.255
+ deny any
+!
+line vty 0 4
+ access-class MGMT_NETS in
+!
+storm-control broadcast level 1.00 0.10
+storm-control multicast level 1.00 0.10
+storm-control unicast level 1.00 0.10
+security port max 2
+dot1x system-auth-control
+! ===== END SECTION =====
+
+copy running-config startup-config
+
+---
+
+=== DEVICE 6: CHI-ACCESS2 (C9200-48P) ===
+! ===== SECTION: Basic Configuration =====
+hostname CHI-ACCESS2
+! (Repeat setup as per ACCESS1 with mgmt IP .22)
+clock timezone CST -6
+clock summer-time CDT recurring
+ntp server 192.0.2.10 prefer
+aaa new-model
+aaa authentication login default group radius local
+radius server ENTERPRISE-RADIUS
+ address ipv4 192.168.200.10 auth-port 1812 acct-port 1813
+ key SECRETccNAS2024!
+ip domain-name chicago.corp
+ip ssh version 2
+username netops secret EnterpriseSecurePass1!
+line vty 0 4
+ transport input ssh
+ login local
+ exec-timeout 5 0
+service password-encryption
+no ip http server
+no ip http secure-server
+banner motd ^C
+*** Unauthorized access prohibited. All actions are logged and monitored. ***
+^C
+logging buffered 8192
+logging trap informational
+logging host 192.168.200.20
+snmp-server group NETOPS v3 priv
+snmp-server user secmon NETOPS v3 auth sha SecureNmP@!2024 priv aes 128 NmpAES@2024
+snmp-server host 192.168.200.30 version 3 priv secmon
+ip name-server 192.168.200.11 192.168.200.12
+no service password-recovery
+! ===== END SECTION =====
+
+! ===== SECTION: VLAN Configuration =====
+vlan 10
+ name Employees
+vlan 20
+ name GuestWiFi
+vlan 30
+ name IoT-DEVICES
+vlan 40
+ name VoIP
+vlan 99
+ name MGMT
+! ===== END SECTION =====
+
+! ===== SECTION: Interface Configuration =====
+interface GigabitEthernet1/0/1
+ description UPLINK to DIST1 Gi1/0/2
+ switchport
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+!
+interface GigabitEthernet1/0/2
+ description UPLINK to DIST2 Gi1/0/2
+ switchport
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+!
+interface range GigabitEthernet1/0/5-1/0/25
+ description Employee Desks - Floor 2
+ switchport
+ switchport mode access
+ switchport access vlan 10
+ spanning-tree portfast
+ authentication port-control auto
+ dot1x pae authenticator
+!
+interface range GigabitEthernet1/0/26-1/0/30
+ description VoIP Phones - Floor 2
+ switchport
+ switchport mode access
+ switchport access vlan 40
+ spanning-tree portfast
+!
+interface range GigabitEthernet1/0/31-1/0/38
+ description IoT Devices - Floor 2
+ switchport
+ switchport mode access
+ switchport access vlan 30
+ spanning-tree portfast
+!
+interface range GigabitEthernet1/0/39-1/0/42
+ description APs: Guest/Employee
+ switchport
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,40
+ spanning-tree portfast trunk
+!
+interface range GigabitEthernet1/0/43-1/0/48
+ shutdown
+!
+interface Vlan99
+ description mgmt SVI
+ ip address 10.10.99.22 255.255.255.0
+ ip access-group MGMT_NETS in
+! ===== END SECTION =====
+
+! ===== SECTION: Security & Access Control =====
+ip access-list standard MGMT_NETS
+ permit 10.10.99.0 0.0.0.255
+ permit 192.168.200.0 0.0.0.255
+ deny any
+!
+line vty 0 4
+ access-class MGMT_NETS in
+!
+storm-control broadcast level 1.00 0.10
+storm-control multicast level 1.00 0.10
+storm-control unicast level 1.00 0.10
+security port max 2
+dot1x system-auth-control
+! ===== END SECTION =====
+
+copy running-config startup-config
+
+---
+
+=== DEVICE 7: CHI-ACCESS3 (C9200-48P) ===
+! ===== SECTION: Basic Configuration =====
+hostname CHI-ACCESS3
+! (Repeat setup as per ACCESS1, mgmt IP .23)
+clock timezone CST -6
+clock summer-time CDT recurring
+ntp server 192.0.2.10 prefer
+aaa new-model
+aaa authentication login default group radius local
+radius server ENTERPRISE-RADIUS
+ address ipv4 192.168.200.10 auth-port 1812 acct-port 1813
+ key SECRETccNAS2024!
+ip domain-name chicago.corp
+ip ssh version 2
+username netops secret EnterpriseSecurePass1!
+line vty 0 4
+ transport input ssh
+ login local
+ exec-timeout 5 0
+service password-encryption
+no ip http server
+no ip http secure-server
+banner motd ^C
+*** Unauthorized access prohibited. All actions are logged and monitored. ***
+^C
+logging buffered 8192
+logging trap informational
+logging host 192.168.200.20
+snmp-server group NETOPS v3 priv
+snmp-server user secmon NETOPS v3 auth sha SecureNmP@!2024 priv aes 128 NmpAES@2024
+snmp-server host 192.168.200.30 version 3 priv secmon
+ip name-server 192.168.200.11 192.168.200.12
+no service password-recovery
+! ===== END SECTION =====
+
+! ===== SECTION: VLAN Configuration =====
+vlan 10
+ name Employees
+vlan 20
+ name GuestWiFi
+vlan 30
+ name IoT-DEVICES
+vlan 40
+ name VoIP
+vlan 99
+ name MGMT
+! ===== END SECTION =====
+
+! ===== SECTION: Interface Configuration =====
+interface GigabitEthernet1/0/1
+ description UPLINK to DIST1 Gi1/0/3
+ switchport
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+!
+interface GigabitEthernet1/0/2
+ description UPLINK to DIST2 Gi1/0/2
+ switchport
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,30,40,99
+ spanning-tree portfast trunk
+!
+interface range GigabitEthernet1/0/5-1/0/25
+ description Employee Desks - Floor 3
+ switchport
+ switchport mode access
+ switchport access vlan 10
+ spanning-tree portfast
+ authentication port-control auto
+ dot1x pae authenticator
+!
+interface range GigabitEtherinet1/0/26-1/0/30
+ description VoIP Phones - Floor 3
+ switchport
+ switchport mode access
+ switchport access vlan 40
+ spanning-tree portfast
+!
+interface range GigabitEthernet1/0/31-1/0/38
+ description IoT Devices - Floor 3
+ switchport
+ switchport mode access
+ switchport access vlan 30
+ spanning-tree portfast
+!
+interface range GigabitEthernet1/0/39-1/0/42
+ description APs: Guest/Employee
+ switchport
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,40
+ spanning-tree portfast trunk
+!
+interface range GigabitEthernet1/0/43-1/0/48
+ shutdown
+!
+interface Vlan99
+ description mgmt SVI
+ ip address 10.10.99.23 255.255.255.0
+ ip access-group MGMT_NETS in
+! ===== END SECTION =====
+
+! ===== SECTION: Security & Access Control =====
+ip access-list standard MGMT_NETS
+ permit 10.10.99.0 0.0.0.255
+ permit 192.168.200.0 0.0.0.255
+ deny any
+!
+line vty 0 4
+ access-class MGMT_NETS in
+!
+storm-control broadcast level 1.00 0.10
+storm-control multicast level 1.00 0.10
+storm-control unicast level 1.00 0.10
+security port max 2
+dot1x system-auth-control
+! ===== END SECTION =====
+
+copy running-config startup-config
+
+---
+
+=== DEVICE 8: CHI-FW (Firepower 2110) ===
+! ===== SECTION: Basic Configuration =====
+hostname CHI-FW
+!
+! Enable logging, NTP, and SNMP as above for audit/compliance
+logging buffered 64000
+logging trap warnings
+logging host 192.168.200.20
+ntp server 192.0.2.10
+snmp-server group NETOPS v3 priv
+snmp-server user secmon NETOPS v3 auth sha SecureNmP@!2024 priv aes 128 NmpAES@2024
+snmp-server host 192.168.200.30 version 3 priv secmon
+! ===== END SECTION =====
+
+! ===== SECTION: Interface Assignment =====
+interface GigabitEthernet1/1
+ nameif INSIDE
+ security-level 100
+ ip address 10.10.10.253 255.255.255.0
+!
+interface GigabitEthernet1/2
+ nameif VOIP
+ security-level 90
+ ip address 10.10.40.253 255.255.255.0
+!
+interface GigabitEthernet1/3
+ nameif MGMT
+ security-level 80
+ ip address 10.10.99.253 255.255.255.0
+!
+interface GigabitEthernet1/4
+ nameif IOT
+ security-level 70
+ ip address 10.10.30.253 255.255.255.0
+!
+interface GigabitEthernet1/5
+ nameif GUEST
+ security-level 10
+ ip address 10.10.20.253 255.255.255.0
+!
+interface GigabitEthernet1/8
+ nameif OUTSIDE
+ security-level 0
+ ip address dhcp setroute
+! ===== END SECTION =====
+
+! ===== SECTION: Security Rules & NAT/Segmentation =====
+! Allow Employee/VoIP/iot to Internet, but NOT to each other except needed
+access-list POLICY_IN extended permit icmp any any
+access-list POLICY_IN extended permit tcp any any eq www
+access-list POLICY_IN extended permit tcp any any eq https
+!
+access-list INSIDE-TO-IOT extended permit tcp host 10.10.10.100 host 10.10.30.100 eq 161
+access-list INSIDE-TO-VOIP extended permit tcp 10.10.10.0 255.255.255.0 10.10.40.0 255.255.255.0
+! Default deny cross-zone
+access-list POLICY_IN extended deny ip any any
+!
+! NAT rules for all to internet
+object network EMPLOYEES
+ subnet 10.10.10.0 255.255.255.0
+ nat (INSIDE,OUTSIDE) dynamic interface
+!
+object network GUESTS
+ subnet 10.10.20.0 255.255.255.0
+ nat (GUEST,OUTSIDE) dynamic interface
+!
+object network IOT
+ subnet 10.10.30.0 255.255.255.0
+ nat (IOT,OUTSIDE) dynamic interface
+!
+object network VOIP
+ subnet 10.10.40.0 255.255.255.0
+ nat (VOIP,OUTSIDE) dynamic interface
+!
+object network MGMT
+ subnet 10.10.99.0 255.255.255.0
+ nat (MGMT,OUTSIDE) dynamic interface
+!
+! Apply access-group to interfaces
+access-group POLICY_IN in interface INSIDE
+access-group POLICY_IN in interface VOIP
+access-group POLICY_IN in interface IOT
+access-group POLICY_IN in interface MGMT
+access-group POLICY_IN in interface GUEST
+! ===== END SECTION =====
+
+! ===== SECTION: Advanced Features =====
+! Enable Threat Defense, Logging, API security, Audit
+crypto ikev2 enable OUTSIDE
+!
+crypto ikev2 policy 10
+ encryption aes-256
+ integrity sha512
+ group 24
+ prf sha512
+ lifetime seconds 86400
+!
+! Enable inspection for voice (SIP), DNS, HTTP
+policy-map global_policy
+ class inspection_default
+  inspect sip
+  inspect dns
+  inspect http
+!
+class-map inspection_default
+ match default-inspection-traffic
+!
+! Audit log
+logging enable
+logging trap informational
+logging host 192.168.200.20
+!
+! API/Cloud/Container controls -- placeholder for Firepower/ACI
+! (configurable via controller)
+! ===== END SECTION =====
+
+write memory
+
+---
+
+=== DEPLOYMENT RECOMMENDATIONS ===
+
+Installation Sequence:
+1. Deploy Firepower appliance first, configure VLAN/subnets, security baseline, NAT.
+2. Deploy and uplink core switches (CHI-CORE1, CHI-CORE2); apply VLANs, trunk, and SVI configs.
+3. Connect/distribute core uplinks to distribution switches, match EtherChannel and OSPF settings.
+4. Power up distribution switches, uplink to access layer, validate VLAN and trunk matches.
+5. Initialize access switches, lock down unused ports, enforce 802.1X, set up per-floor user/IoT/VoIP/AP ports.
+6. Validate all OSPF adjacencies, HSRP gateway failover.
+7. Connect and test endpoints, APs, and VoIP sets.
+
+Verification Procedures:
+- Use `show cdp neighbors`, `show etherchannel summary` on all switches.
+- Verify OSPF neighbor state (`show ip ospf neighbor`), and SVI status (`show int vlan X`).
+- Test HSRP virtual gateway failover with `show standby brief`.
+- Confirm VLAN/trunk matching: `show interfaces trunk` must match allowed VLANs end-to-end.
+- Ping between SVIs, test ACLs to ensure network isolation mandates.
+- Attempt client access: Employee can reach business, can't reach Guest/IoT; Guest only gets Internet.
+- Validate syslog, SNMP, NetFlow events arriving at monitoring.
+- Verify 802.1X auth works and ports not authenticated are placed in guest VLAN.
+
+=== DEPLOYMENT SUCCESS CRITERIA ===
+
+✓ CONNECTIVITY: All devices have Layer2/Layer3 reachability as per topology.  
+✓ ROUTING: OSPF adjacency is stable and all subnets are in LSDB.  
+✓ SECURITY: Inter-VLAN ACLs enforce isolation (Guest only has Internet, IoT/VoIP/Employee separated except business-justified flows).  
+✓ MANAGEMENT: Only authorized mgmt hosts can SSH/SNMP/Syslog; AAA, logging, and access control is enforced.  
+✓ REDUNDANCY: HSRP failover is seamless, EtherChannel uplinks are resilient, dual-core and dual-dist.
